@@ -49,6 +49,23 @@ namespace PerfWidget
         [DllImport("user32.dll")]
         public static extern bool DestroyIcon(IntPtr hIcon);
 
+        [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+        public static extern uint PdhOpenQuery(string dataSource, IntPtr userData, out IntPtr query);
+
+        [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+        public static extern uint PdhAddEnglishCounter(IntPtr query, string fullCounterPath,
+            IntPtr userData, out IntPtr counter);
+
+        [DllImport("pdh.dll")]
+        public static extern uint PdhCollectQueryData(IntPtr query);
+
+        [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+        public static extern uint PdhGetFormattedCounterArray(IntPtr counter, uint format,
+            ref uint bufferSize, out uint itemCount, IntPtr buffer);
+
+        [DllImport("pdh.dll")]
+        public static extern uint PdhCloseQuery(IntPtr query);
+
         [StructLayout(LayoutKind.Sequential)]
         public struct POINT { public int X; public int Y; }
 
@@ -62,6 +79,22 @@ namespace PerfWidget
             public byte BlendFlags;
             public byte SourceConstantAlpha;
             public byte AlphaFormat;
+        }
+
+        // PDH_FMT_COUNTERVALUE: the status followed by a union whose widest member
+        // is a double, hence the 8-byte offset.
+        [StructLayout(LayoutKind.Explicit)]
+        public struct PDH_FMT_COUNTERVALUE
+        {
+            [FieldOffset(0)] public uint CStatus;
+            [FieldOffset(8)] public double DoubleValue;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct PDH_FMT_COUNTERVALUE_ITEM
+        {
+            public IntPtr Name;
+            public PDH_FMT_COUNTERVALUE Value;
         }
     }
 
@@ -87,9 +120,11 @@ namespace PerfWidget
 
         private PerformanceCounter cpu;
         private PerformanceCounter ram;
+        private readonly GpuUsage gpu = new GpuUsage();
 
         private float cpuVal = -1f;
         private float ramVal = -1f;
+        private float gpuVal = -1f;
         private float diskVal = -1f;
         private float batteryPct = -1f;
         private int batterySeconds = -1;
@@ -131,7 +166,12 @@ namespace PerfWidget
 
         private int PanelWidth { get { return verticalLayout ? VerticalPanelW : HorizontalMetricsColW * SegmentCount; } }
         private int MetricsHeight { get { return verticalLayout ? AppRowH * SegmentCount : HorizontalMetricsH; } }
-        private int SegmentCount { get { return batteryOnAC ? 3 : 4; } }
+        private int SegmentCount
+        {
+            // The GPU tile is left out on systems that expose no GPU counters, the
+            // battery one on AC power.
+            get { return (batteryOnAC ? 3 : 4) + (gpu.Available ? 1 : 0); }
+        }
         private int PanelHeight { get { return MetricsHeight + AppRowH * AppRowCount; } }
         private int LogicalW { get { return PanelWidth + ShadowGap; } }
         private int LogicalH { get { return PanelHeight + ShadowGap; } }
@@ -246,6 +286,7 @@ namespace PerfWidget
             if (appIcon != null) appIcon.Dispose();
             if (cpu != null) cpu.Dispose();
             if (ram != null) ram.Dispose();
+            gpu.Dispose();
             if (gfx != null) gfx.Dispose();
             if (canvas != null) canvas.Dispose();
             if (labelFont != null) labelFont.Dispose();
@@ -262,6 +303,7 @@ namespace PerfWidget
 
             Prime(cpu);
             Prime(ram);
+            gpu.Open();
         }
 
         private static void Prime(PerformanceCounter pc)
@@ -665,6 +707,7 @@ namespace PerfWidget
         {
             cpuVal = Read(cpu);
             ramVal = Read(ram);
+            gpuVal = gpu.Read();
 
             try
             {
@@ -701,6 +744,140 @@ namespace PerfWidget
             if (pc == null) return -1f;
             try { return Clamp(pc.NextValue()); }
             catch { return -1f; }
+        }
+
+        // GPU load is only exposed through the "GPU Engine" performance counters
+        // (Windows 10 1709+), one instance per process, adapter and engine. A query
+        // with a wildcard reports them all in one call, which the
+        // PerformanceCounter class cannot do.
+        private sealed class GpuUsage : IDisposable
+        {
+            private const string CounterPath = @"\GPU Engine(*)\Utilization Percentage";
+            private const uint PdhFmtDouble = 0x00000200;
+            private const uint PdhMoreData = 0x800007D2;
+            private const uint PdhNoInstance = 0x800007D1;
+            private const uint PdhStatusValidData = 0;
+            private const uint PdhStatusNewData = 1;
+
+            private IntPtr query;
+            private IntPtr counter;
+            private IntPtr buffer;
+            private int bufferSize;
+            private readonly Dictionary<string, double> perEngine = new Dictionary<string, double>();
+
+            public bool Available { get { return counter != IntPtr.Zero; } }
+
+            public void Open()
+            {
+                Close();
+
+                IntPtr q;
+                if (Native.PdhOpenQuery(null, IntPtr.Zero, out q) != 0) return;
+
+                IntPtr c;
+                // The English name keeps the query valid on a localized Windows.
+                if (Native.PdhAddEnglishCounter(q, CounterPath, IntPtr.Zero, out c) != 0)
+                {
+                    Native.PdhCloseQuery(q);
+                    return;
+                }
+
+                query = q;
+                counter = c;
+
+                // The first collection only primes this rate counter.
+                Native.PdhCollectQueryData(query);
+            }
+
+            /// <summary>Load of the busiest GPU engine, in percent; -1 when unknown.</summary>
+            public float Read()
+            {
+                if (!Available) return -1f;
+
+                if (Native.PdhCollectQueryData(query) != 0)
+                {
+                    // The performance provider occasionally restarts (driver update,
+                    // sleep/resume); reopening restores the tile.
+                    Open();
+                    return -1f;
+                }
+
+                uint size = 0;
+                uint count = 0;
+                uint status = Native.PdhGetFormattedCounterArray(counter, PdhFmtDouble,
+                    ref size, out count, IntPtr.Zero);
+
+                if (status == 0 && count == 0) return 0f;
+                if (status == PdhNoInstance) return 0f;
+                if (status != PdhMoreData || size == 0) return -1f;
+
+                if ((int)size > bufferSize)
+                {
+                    if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
+                    buffer = Marshal.AllocHGlobal((int)size);
+                    bufferSize = (int)size;
+                }
+
+                status = Native.PdhGetFormattedCounterArray(counter, PdhFmtDouble,
+                    ref size, out count, buffer);
+                if (status != 0) return -1f;
+
+                perEngine.Clear();
+                int itemSize = Marshal.SizeOf(typeof(Native.PDH_FMT_COUNTERVALUE_ITEM));
+                for (uint i = 0; i < count; i++)
+                {
+                    IntPtr itemPtr = new IntPtr(buffer.ToInt64() + (long)i * itemSize);
+                    Native.PDH_FMT_COUNTERVALUE_ITEM item =
+                        (Native.PDH_FMT_COUNTERVALUE_ITEM)Marshal.PtrToStructure(
+                            itemPtr, typeof(Native.PDH_FMT_COUNTERVALUE_ITEM));
+
+                    if (item.Value.CStatus != PdhStatusValidData &&
+                        item.Value.CStatus != PdhStatusNewData) continue;
+
+                    // Instance names look like
+                    // "pid_1234_luid_0x00000000_0x000022D8_phys_0_eng_0_engtype_3D";
+                    // everything from the LUID on identifies one GPU engine.
+                    string name = Marshal.PtrToStringUni(item.Name);
+                    int luid = name == null
+                        ? -1
+                        : name.IndexOf("luid_", StringComparison.OrdinalIgnoreCase);
+                    if (luid < 0) continue;
+
+                    // Only one process uses an engine at a time, so its per-process
+                    // loads add up to the time that engine was busy.
+                    string engine = name.Substring(luid);
+                    double load;
+                    perEngine.TryGetValue(engine, out load);
+                    perEngine[engine] = load + item.Value.DoubleValue;
+                }
+
+                double busiest = 0.0;
+                foreach (double load in perEngine.Values)
+                    if (load > busiest) busiest = load;
+
+                return Clamp((float)busiest);
+            }
+
+            public void Dispose()
+            {
+                Close();
+                if (buffer != IntPtr.Zero)
+                {
+                    Marshal.FreeHGlobal(buffer);
+                    buffer = IntPtr.Zero;
+                    bufferSize = 0;
+                }
+            }
+
+            private void Close()
+            {
+                if (query != IntPtr.Zero)
+                {
+                    Native.PdhCloseQuery(query);
+                    query = IntPtr.Zero;
+                }
+                counter = IntPtr.Zero;
+            }
         }
 
         private static float Clamp(float v)
@@ -1054,13 +1231,17 @@ namespace PerfWidget
             }
 
             // The battery is only relevant off power; on AC the tile is dropped
-            // and the remaining metrics share the full width.
+            // and the remaining metrics share the full width. The GPU tile only
+            // exists on systems that expose GPU counters.
             int segments = SegmentCount;
-            DrawSegment(g, "CPU", cpuVal, FormatPercent(cpuVal), 0, segments);
-            DrawSegment(g, "RAM", ramVal, FormatPercent(ramVal), 1, segments);
-            DrawSegment(g, "DISK", diskVal, FormatPercent(diskVal), 2, segments);
+            int index = 0;
+            DrawSegment(g, "CPU", cpuVal, FormatPercent(cpuVal), index++, segments);
+            DrawSegment(g, "RAM", ramVal, FormatPercent(ramVal), index++, segments);
+            if (gpu.Available)
+                DrawSegment(g, "GPU", gpuVal, FormatPercent(gpuVal), index++, segments);
+            DrawSegment(g, "DISK", diskVal, FormatPercent(diskVal), index++, segments);
             if (!batteryOnAC)
-                DrawSegment(g, "BAT", batteryPct, FormatBatteryText(), 3, segments);
+                DrawSegment(g, "BAT", batteryPct, FormatBatteryText(), index++, segments);
 
             for (int i = 0; i < AppRowCount; i++)
                 DrawAppRow(g, i);

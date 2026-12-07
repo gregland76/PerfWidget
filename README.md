@@ -1,6 +1,6 @@
 # PerfWidget
 
-Petit widget Windows de surveillance des performances : CPU, mémoire et
+Petit widget Windows de surveillance des performances : CPU, mémoire, GPU et
 utilisation du disque `C:`, affichés dans une fenêtre transparente toujours
 au premier plan.
 
@@ -11,6 +11,11 @@ au premier plan.
 
 - **CPU** : charge processeur totale (`% Processor Time`)
 - **Mémoire** : `% Committed Bytes In Use`
+- **GPU** : taux d'occupation du GPU, mesuré comme dans le Gestionnaire des
+  tâches (moteur graphique le plus sollicité, toutes activités confondues :
+  3D, calcul, décodage vidéo). La tuile est **masquée** si le système n'expose
+  pas les compteurs GPU (Windows 10 version 1709 minimum) ; les autres métriques
+  se partagent alors toute la largeur
 - **Disque** : espace utilisé sur `C:`
 - **Batterie** : temps restant estimé ; l'indicateur est **masqué lorsque
   l'appareil est sur secteur** (les autres métriques se partagent alors toute
